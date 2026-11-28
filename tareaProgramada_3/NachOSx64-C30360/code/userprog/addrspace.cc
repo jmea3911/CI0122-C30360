@@ -24,6 +24,59 @@
 #include "bitmap.h"
 #include "synch.h"
 
+
+#ifdef VM
+//----------------------------------------------------------------------
+// Proyecto 3: estado global de la memoria virtual
+//----------------------------------------------------------------------
+#define SwapPages 256			// swap area (at least 64 pages)
+
+struct FrameInfo {			// inverted page table: one entry per frame
+    AddrSpace *owner;			// NULL if the frame is free
+    int vpn;				// virtual page held by the frame
+};
+
+static FrameInfo ipt[NumPhysPages];
+static Semaphore *vmSem = NULL;		// mutual exclusion for the whole VM state
+static BitMap *swapMap = NULL;		// free/used swap slots
+static OpenFile *swapFile = NULL;
+static bool vmReady = false;
+static int clockHand = 0;		// second chance over the frames
+static int tlbHand = 0;			// second chance over the TLB entries
+static int maxSwapSlot = -1;		// highest swap slot ever used
+
+static void
+VMInit()
+{
+    if (vmReady)
+        return;
+    vmReady = true;
+    vmSem = new Semaphore("VM mutex", 1);
+    swapMap = new BitMap(SwapPages);
+    for (int i = 0; i < NumPhysPages; i++) {
+        ipt[i].owner = NULL;
+        ipt[i].vpn = -1;
+    }
+    fileSystem->Remove("SWAP");
+    fileSystem->Create("SWAP", SwapPages * PageSize);
+    swapFile = fileSystem->Open("SWAP");
+    ASSERT(swapFile != NULL);
+}
+
+// Copy the part of one segment that falls inside virtual page "vpn"
+static void
+CopySegment(OpenFile *f, int segVA, int segFile, int segSize, int vpn, char *dst)
+{
+    int pageStart = vpn * PageSize;
+    int pageEnd = pageStart + PageSize;
+    int segEnd = segVA + segSize;
+    int from = (segVA > pageStart) ? segVA : pageStart;
+    int to = (segEnd < pageEnd) ? segEnd : pageEnd;
+    if (segSize > 0 && from < to)
+        f->ReadAt(dst + (from - pageStart), to - from, segFile + (from - segVA));
+}
+#endif
+
 //----------------------------------------------------------------------
 // SwapHeader
 // 	Do little endian to big endian conversion on the bytes in the 
@@ -84,6 +137,34 @@ AddrSpace::AddrSpace(OpenFile *executable)
 
 
 
+#ifdef VM
+    // Demand paging: nothing is loaded now, every page starts invalid
+    VMInit();
+    exeFile = executable;			// kept open; deleted in ~AddrSpace
+    segVA[0] = noffH.code.virtualAddr;
+    segFile[0] = noffH.code.inFileAddr;
+    segSize[0] = noffH.code.size;
+    segVA[1] = noffH.initData.virtualAddr;
+    segFile[1] = noffH.initData.inFileAddr;
+    segSize[1] = noffH.initData.size;
+
+    pageTable = new TranslationEntry[numPages];
+    swapSlot = new int[numPages];
+    for (i = 0; i < numPages; i++) {
+        pageTable[i].virtualPage = i;
+        pageTable[i].physicalPage = 0;
+        pageTable[i].valid = false;		// VM: every page starts invalid
+        pageTable[i].use = false;
+        pageTable[i].dirty = false;
+        pageTable[i].readOnly = false;
+        swapSlot[i] = -1;
+    }
+    sharedPages = numPages;			// unused with VM
+    sharedUsers = new int;
+    *sharedUsers = 1;
+    return;
+#endif
+
 // check there are enough free frames, then take them (all under the mutex)
     machine->memoryMapSem->P();
     if (numPages > (unsigned int)machine->memoryMap->NumClear()) {
@@ -139,6 +220,11 @@ AddrSpace::Fits(OpenFile *executable)
         return false;
     unsigned int size = noffH.code.size + noffH.initData.size +
                         noffH.uninitData.size + UserStackSize;
+#ifdef VM
+    // With demand paging the program does not need free frames, only swap
+    VMInit();
+    return divRoundUp(size, PageSize) <= (unsigned int)swapMap->NumClear();
+#endif
     machine->memoryMapSem->P();
     bool ok = divRoundUp(size, PageSize) <= (unsigned int)machine->memoryMap->NumClear();
     machine->memoryMapSem->V();
@@ -148,6 +234,11 @@ AddrSpace::Fits(OpenFile *executable)
 AddrSpace::AddrSpace(AddrSpace *parent)
 {
     unsigned int i;
+
+#ifdef VM
+    printf("Fork is not supported together with VM\n");
+    ASSERT(false);
+#endif
 
     numPages = parent->numPages;
     sharedPages = parent->sharedPages;
@@ -209,6 +300,29 @@ AddrSpace::LoadSegment(OpenFile *executable, int virtualAddr, int size,
 
 AddrSpace::~AddrSpace()
 {
+#ifdef VM
+    // machine is NULL if NachOS is already cleaning up (see Cleanup).
+    // No semaphore here: this runs from the scheduler, it must not block.
+    if (machine != NULL) {
+        for (unsigned int vpn = 0; vpn < numPages; vpn++) {
+            if (pageTable[vpn].valid) {
+                int f = pageTable[vpn].physicalPage;
+                ipt[f].owner = NULL;
+                machine->memoryMap->Clear(f);
+                for (int t = 0; t < TLBSize; t++)	// stale TLB entries
+                    if (machine->tlb[t].valid && machine->tlb[t].physicalPage == f)
+                        machine->tlb[t].valid = false;
+            }
+            if (swapSlot[vpn] >= 0)
+                swapMap->Clear(swapSlot[vpn]);
+        }
+    }
+    delete [] swapSlot;
+    delete exeFile;
+    delete [] pageTable;
+    delete sharedUsers;
+    return;
+#endif
     // machine is NULL if NachOS is already cleaning up (see Cleanup)
     if (machine != NULL) {
         machine->memoryMapSem->P();
@@ -268,7 +382,13 @@ AddrSpace::InitRegisters()
 //----------------------------------------------------------------------
 
 void AddrSpace::SaveState() 
-{}
+{
+#ifdef VM
+    // the TLB belongs to the running process: keep use/dirty, then empty it
+    SyncTLB();
+    InvalidateTLB();
+#endif
+}
 
 //----------------------------------------------------------------------
 // AddrSpace::RestoreState
@@ -280,6 +400,191 @@ void AddrSpace::SaveState()
 
 void AddrSpace::RestoreState() 
 {
+#ifdef VM
+    // Translate uses the TLB only (pageTable must be NULL)
+    InvalidateTLB();
+    machine->pageTable = NULL;
+    machine->pageTableSize = 0;
+#else
     machine->pageTable = pageTable;
     machine->pageTableSize = numPages;
+#endif
 }
+
+#ifdef VM
+//----------------------------------------------------------------------
+// Proyecto 3: page fault handling, TLB and SWAP
+//----------------------------------------------------------------------
+
+// Copy "use" and "dirty" of the TLB entries into the page table. The
+// hardware only sets these bits in the TLB entry.
+void
+AddrSpace::SyncTLB()
+{
+    for (int i = 0; i < TLBSize; i++) {
+        TranslationEntry *t = &machine->tlb[i];
+        if (!t->valid)
+            continue;
+        unsigned int vpn = t->virtualPage;
+        if (vpn < numPages && pageTable[vpn].valid
+                && pageTable[vpn].physicalPage == t->physicalPage) {
+            if (t->use)
+                pageTable[vpn].use = true;
+            if (t->dirty)
+                pageTable[vpn].dirty = true;
+        }
+    }
+}
+
+void
+AddrSpace::InvalidateTLB()
+{
+    for (int i = 0; i < TLBSize; i++)
+        machine->tlb[i].valid = false;
+}
+
+// Put the translation of "vpn" in the TLB. Free entry first, otherwise
+// second chance: entries with use = 1 get use = 0 and are skipped once.
+void
+AddrSpace::InstallTLB(int vpn)
+{
+    int slot = -1;
+    for (int i = 0; i < TLBSize && slot < 0; i++)
+        if (!machine->tlb[i].valid)
+            slot = i;
+
+    while (slot < 0) {
+        int i = tlbHand;
+        tlbHand = (tlbHand + 1) % TLBSize;
+        TranslationEntry *t = &machine->tlb[i];
+        // keep the information before touching the entry
+        unsigned int old = t->virtualPage;
+        if (old < numPages && pageTable[old].valid
+                && pageTable[old].physicalPage == t->physicalPage) {
+            if (t->use)
+                pageTable[old].use = true;
+            if (t->dirty)
+                pageTable[old].dirty = true;
+        }
+        if (t->use)
+            t->use = false;			// second chance
+        else
+            slot = i;				// victim
+    }
+
+    machine->tlb[slot] = pageTable[vpn];
+    machine->tlb[slot].use = false;
+}
+
+// Fill "frame" with the contents of virtual page "vpn"
+void
+AddrSpace::LoadPage(int vpn, int frame)
+{
+    char *dst = &machine->mainMemory[frame * PageSize];
+    bzero(dst, PageSize);			// uninitialized data and stack
+
+    if (swapSlot[vpn] >= 0) {			// it was evicted dirty before
+        swapFile->ReadAt(dst, PageSize, swapSlot[vpn] * PageSize);
+        stats->numDiskReads++;
+        return;
+    }
+    // first time: code and initialized data come from the executable
+    for (int k = 0; k < 2; k++)
+        CopySegment(exeFile, segVA[k], segFile[k], segSize[k], vpn, dst);
+}
+
+// Send the page held by "frame" to swap if it is dirty and free the frame
+// for its new user. Clean pages are rebuilt from the executable (code,
+// initialized data) or from zeros, or still have a valid copy in swap.
+void
+AddrSpace::Evict(int frame)
+{
+    AddrSpace *o = ipt[frame].owner;
+    int vpn = ipt[frame].vpn;
+    TranslationEntry *e = &o->pageTable[vpn];
+
+    if (e->dirty) {
+        int slot = o->swapSlot[vpn];
+        if (slot < 0) {
+            slot = swapMap->Find();
+            ASSERT(slot >= 0);			// swap full
+            o->swapSlot[vpn] = slot;
+            if (slot > maxSwapSlot)
+                maxSwapSlot = slot;
+        }
+        swapFile->WriteAt(&machine->mainMemory[frame * PageSize], PageSize,
+                          slot * PageSize);
+        stats->numDiskWrites++;
+    }
+    e->valid = false;
+    e->use = false;
+    e->dirty = false;
+    for (int i = 0; i < TLBSize; i++)		// the TLB must not keep it
+        if (machine->tlb[i].valid && machine->tlb[i].physicalPage == frame)
+            machine->tlb[i].valid = false;
+    ipt[frame].owner = NULL;
+}
+
+// A free frame, or the victim chosen with second chance (clock) over the
+// inverted page table. The caller already did SyncTLB().
+int
+AddrSpace::GetFrame()
+{
+    int f = machine->memoryMap->Find();
+    if (f >= 0)
+        return f;
+
+    while (true) {
+        f = clockHand;
+        clockHand = (clockHand + 1) % NumPhysPages;
+        ASSERT(ipt[f].owner != NULL);
+        TranslationEntry *e = &ipt[f].owner->pageTable[ipt[f].vpn];
+        if (e->use)
+            e->use = false;			// second chance
+        else {
+            Evict(f);
+            return f;				// the frame stays marked as used
+        }
+    }
+}
+
+// PageFaultException for virtual page "vpn": the page may be missing from
+// memory (a real page fault) or only from the TLB.
+void
+AddrSpace::PageFault(int vpn)
+{
+    vmSem->P();
+    stats->numPageExceptions++;
+    if (vpn < 0 || vpn >= (int)numPages) {
+        printf("Address error: virtual page %d is outside the address space\n", vpn);
+        ASSERT(false);
+    }
+
+    if (!pageTable[vpn].valid) {
+        stats->numPageFaults++;
+        SyncTLB();
+        int frame = GetFrame();
+        LoadPage(vpn, frame);
+        pageTable[vpn].physicalPage = frame;
+        pageTable[vpn].valid = true;
+        pageTable[vpn].use = false;
+        pageTable[vpn].dirty = false;
+        ipt[frame].owner = this;
+        ipt[frame].vpn = vpn;
+        DEBUG('v', "Page fault: page %d -> frame %d\n", vpn, frame);
+    }
+    InstallTLB(vpn);
+    vmSem->V();
+}
+
+void
+AddrSpace::VMCleanup()
+{
+    if (!vmReady)
+        return;
+    printf("Swap: highest position used %d\n", maxSwapSlot);
+    delete swapFile;
+    swapFile = NULL;
+    fileSystem->Remove("SWAP");
+}
+#endif

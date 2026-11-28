@@ -47,6 +47,25 @@ class AddrSpace {
     int *sharedUsers;			// How many address spaces share them
     unsigned int numPages;		// Number of pages in the virtual 
 					// address space
+
+#ifdef VM
+  public:
+    // Proyecto 3: memoria virtual por demanda, TLB y SWAP
+    void PageFault(int vpn);		// resolve a PageFaultException
+    static void VMCleanup();		// print swap stats, remove the swap file
+
+  private:
+    OpenFile *exeFile;			// executable, kept open to load pages on demand
+    int segVA[2], segFile[2], segSize[2];	// code (0) and initData (1)
+    int *swapSlot;			// per virtual page: swap slot, -1 if none
+
+    void SyncTLB();			// copy use/dirty of the TLB entries to pageTable
+    void InvalidateTLB();
+    void InstallTLB(int vpn);		// second chance replacement in the TLB
+    void LoadPage(int vpn, int frame);	// from swap, executable or zeros
+    static int GetFrame();		// free frame or second chance victim
+    static void Evict(int frame);
+#endif
 };
 
 #endif // ADDRSPACE_H
