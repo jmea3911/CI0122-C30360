@@ -582,7 +582,10 @@ void NachOS_Shutdown() {	// System call 25
 void
 ExceptionHandler(ExceptionType which)
 {
-    int type = machine->ReadRegister(2) - SC_User;
+    int raw = machine->ReadRegister(2);
+    // Programas compilados con el start.s del curso llevan el desplazamiento
+    // SC_User; los .lab del Proyecto 3 usan la numeracion original (sin desplazamiento).
+    int type = (raw >= SC_User) ? raw - SC_User : raw;
 
     switch ( which ) {
 
