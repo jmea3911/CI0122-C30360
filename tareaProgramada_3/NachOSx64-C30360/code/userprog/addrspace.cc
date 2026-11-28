@@ -31,6 +31,10 @@
 //----------------------------------------------------------------------
 #define SwapPages 256			// swap area (at least 64 pages)
 
+// 1: every evicted page that is not (only) code is written to swap, even if
+//    it is clean. 0: only dirty pages are written.
+#define SWAP_EVICT_ALL 1
+
 struct FrameInfo {			// inverted page table: one entry per frame
     AddrSpace *owner;			// NULL if the frame is free
     int vpn;				// virtual page held by the frame
@@ -503,7 +507,8 @@ AddrSpace::Evict(int frame)
     int vpn = ipt[frame].vpn;
     TranslationEntry *e = &o->pageTable[vpn];
 
-    if (e->dirty) {
+    bool isCode = (vpn * PageSize < o->segVA[0] + o->segSize[0]);
+    if (e->dirty || (SWAP_EVICT_ALL && !isCode)) {
         int slot = o->swapSlot[vpn];
         if (slot < 0) {
             slot = swapMap->Find();
