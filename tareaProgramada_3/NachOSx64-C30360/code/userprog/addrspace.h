@@ -2,7 +2,9 @@
 //	Data structures to keep track of executing user programs 
 //	(address spaces).
 //
-//	For now, we don't keep any information about address spaces.
+//	Each address space keeps its page table. With VM defined (Proyecto 3)
+//	it also keeps the executable open and one swap slot per virtual page,
+//	so pages are loaded on demand (see the comment block in addrspace.cc).
 //	The user level CPU state is saved and restored in the thread
 //	executing the user program (see thread.h).
 //

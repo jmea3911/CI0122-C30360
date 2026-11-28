@@ -25,6 +25,81 @@
 #include "synch.h"
 
 
+/*
+ * ======================================================================
+ * Proyecto 3: memoria virtual de NachOS (paginacion por demanda)
+ * ======================================================================
+ *
+ * ESTRUCTURAS
+ *  - pageTable (una por AddrSpace): se indexa por numero de pagina virtual
+ *    (vpn). Cada entrada es un TranslationEntry: virtualPage, physicalPage,
+ *    valid, readOnly, use y dirty. Con VM todas las entradas empiezan con
+ *    valid = false: al crear el proceso no se carga ninguna pagina.
+ *  - tlb (una sola, en Machine): TLBSize = 4 entradas, cada una de tipo
+ *    TranslationEntry. Con USE_TLB, Machine::pageTable debe ser NULL y
+ *    Translate solo mira la TLB. La TLB es una cache de la tabla de paginas:
+ *    si la pagina no esta en la TLB hay un PageFaultException, aunque la
+ *    pagina si este en memoria (en ese caso solo se copia la entrada).
+ *    El hardware pone use y dirty en la entrada de la TLB, no en la
+ *    tabla de paginas; por eso SyncTLB() las copia antes de decidir.
+ *  - ipt (tabla de paginas invertida, un elemento por marco): quien usa el
+ *    marco (AddrSpace) y que pagina virtual contiene. Se usa para elegir
+ *    y desalojar victimas.
+ *  - SWAP: archivo "SWAP" con SwapPages paginas (swapMap controla los
+ *    espacios libres) y swapSlot[vpn] en cada AddrSpace con el espacio
+ *    donde esta la copia de cada pagina (-1 si no tiene).
+ *
+ * TABLA DE CASOS DE UNA FALTA DE PAGINA (la pagina no esta en memoria)
+ *
+ *  Tipo de pagina      De donde entra            Puede estar sucia   Victima (si la desalojan)
+ *  ------------------  ------------------------  ------------------  --------------------------------
+ *  Texto (codigo)      ejecutable (segmento      No (solo se lee)    Se descarta; no va al SWAP. Si una
+ *                      code)                                         pagina mezcla codigo y datos y
+ *                                                                    esta sucia, si va al SWAP.
+ *  Datos inicializados 1a vez: ejecutable        Si                  Va al SWAP.
+ *                      Despues: SWAP
+ *  Datos no            1a vez: ceros (bzero)     Si                  Va al SWAP.
+ *  inicializados       Despues: SWAP
+ *  Pila                1a vez: ceros (bzero)     Si                  Va al SWAP.
+ *                      Despues: SWAP
+ *
+ *  En todos los casos, para que la excepcion no vuelva a ocurrir se
+ *  actualizan: la tabla de paginas del dueno de la victima (valid = false),
+ *  la TLB (se invalida la entrada de la victima), la ipt, y para la pagina
+ *  que entra su entrada en la tabla de paginas (marco, valid = true,
+ *  use = dirty = false) y una entrada de la TLB.
+ *
+ * FLUJO DE PageFault(vpn)  (bajo vmSem, el semaforo que protege todo esto)
+ *  1. Se cuenta la excepcion. Si la pagina no esta valida en la tabla de
+ *     paginas, se cuenta una falta de pagina real y se busca un marco:
+ *     uno libre o la victima de Second Chance (GetFrame).
+ *  2. Si la victima debe ir al SWAP, se escribe (Evict) y se actualizan
+ *     sus estructuras. La pagina entrante se carga con LoadPage.
+ *  3. Se instala la traduccion en la TLB (InstallTLB), tambien con Second
+ *     Chance. La instruccion que fallo se vuelve a ejecutar (no se avanza
+ *     el PC).
+ *
+ * REEMPLAZO (Second Chance, como pide el Read.Me)
+ *  - Marcos: reloj sobre la ipt. Si la pagina tiene use = 1 se le pone 0 y
+ *    se salta; si tiene use = 0 es la victima.
+ *  - TLB: primero una entrada libre; si no, reloj sobre las entradas,
+ *    guardando antes use/dirty de la entrada en la tabla de paginas.
+ *  - Al cambiar de proceso (SaveState/RestoreState) se guardan use/dirty
+ *    y se invalida toda la TLB, porque sus entradas son de un solo proceso.
+ *
+ * SWAP
+ *  - Tamano: la regla general es 2 veces la memoria fisica (2 x 32 = 64
+ *    paginas, el minimo que pide el Read.Me); se usan 256 para dar margen.
+ *  - SWAP_EVICT_ALL = 1: toda pagina evictada que no sea de codigo se
+ *    escribe al SWAP, este sucia o no. Con 0 solo se escriben las sucias.
+ *    Con 1 se reproducen los contadores de escrituras del Read.Me
+ *    (matmult20 = 46); con 0 da 40.
+ *  - Las lecturas y escrituras al SWAP se cuentan en Disk I/O.
+ *
+ * LIMITACION: Fork no esta soportado junto con VM (los hilos de un mismo
+ * proceso necesitarian compartir las paginas de codigo y datos).
+ */
+
 #ifdef VM
 //----------------------------------------------------------------------
 // Proyecto 3: estado global de la memoria virtual
