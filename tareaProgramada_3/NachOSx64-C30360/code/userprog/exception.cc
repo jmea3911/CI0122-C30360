@@ -58,11 +58,27 @@ void returnFromSystemCall() {
 
 }
 
+// Access to user memory from a system call. A page fault inside the system
+// call is resolved by the exception handler; the access is then repeated.
+static void readUserByte( int addr, int * value ) {
+   for ( int tries = 0; tries < 8; tries++ )
+      if ( machine->ReadMem( addr, 1, value ) )
+         return;
+   ASSERT( false );
+}
+
+static void writeUserByte( int addr, int value ) {
+   for ( int tries = 0; tries < 8; tries++ )
+      if ( machine->WriteMem( addr, 1, value ) )
+         return;
+   ASSERT( false );
+}
+
 static void readStringFromUser( int addr, char * buffer, int max ) {
    int i = 0;
    int value = 1;
    while ( i < max - 1 && value != 0 ) {
-      machine->ReadMem( addr + i, 1, &value );
+      readUserByte( addr + i, &value );
       buffer[ i++ ] = (char) value;
    }
    buffer[ i ] = '\0';
@@ -71,14 +87,14 @@ static void readStringFromUser( int addr, char * buffer, int max ) {
 static void readBufferFromUser( int addr, char * buffer, int size ) {
    for ( int i = 0; i < size; i++ ) {
       int value;
-      machine->ReadMem( addr + i, 1, &value );
+      readUserByte( addr + i, &value );
       buffer[ i ] = (char) value;
    }
 }
 
 static void writeBufferToUser( int addr, const char * buffer, int size ) {
    for ( int i = 0; i < size; i++ )
-      machine->WriteMem( addr + i, 1, (unsigned char) buffer[ i ] );
+      writeUserByte( addr + i, (unsigned char) buffer[ i ] );
 }
 
 /*
@@ -156,7 +172,9 @@ void NachOS_Exec() {		// System call 2
    strcpy( threadName, "Exec process" );
    Thread * newT = new Thread( threadName );
    newT->space = new AddrSpace( executable );
+#ifndef VM
    delete executable;			// everything is already in memory
+#endif					// with VM the AddrSpace keeps it open
    newT->openFilesTable = new NachosOpenFilesTable();
    newT->spaceId = id;
 
@@ -697,6 +715,10 @@ ExceptionHandler(ExceptionType which)
           break;
 
        case PageFaultException: {
+#ifdef VM
+          int badAddr = machine->ReadRegister( BadVAddrReg );
+          currentThread->space->PageFault( (int) ( (unsigned) badAddr / PageSize ) );
+#endif
           break;
        }
 
