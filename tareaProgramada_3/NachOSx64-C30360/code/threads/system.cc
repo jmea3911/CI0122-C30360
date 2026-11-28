@@ -8,6 +8,9 @@
 #include "copyright.h"
 #include "system.h"
 #include "preemptive.h"
+#ifdef VM
+#include "addrspace.h"
+#endif
 
 // This defines *all* of the global data structures used by Nachos.
 // These are all initialized and de-allocated by this file.
@@ -210,6 +213,10 @@ Cleanup()
     delete postOffice;
 #endif
     
+#ifdef VM
+    AddrSpace::VMCleanup();     // before the file system goes away
+#endif
+
 #ifdef USER_PROGRAM
     delete machine;
     machine = NULL;     // ~AddrSpace checks this
